@@ -1,12 +1,35 @@
 from flask import Flask, jsonify, request, render_template
 from datetime import datetime, date
 import yfinance as yf
-import uuid
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import os
 
 app = Flask(__name__)
 
-# In-memory database
-options_db = {}
+DATABASE_URL = os.environ.get('DATABASE_URL')
+
+
+def get_db():
+    """Get database connection."""
+    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+
+
+def init_db():
+    """Initialize database table."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS options (
+                    id SERIAL PRIMARY KEY,
+                    ticker VARCHAR(10) NOT NULL,
+                    expiration DATE NOT NULL,
+                    strike DECIMAL(10, 2) NOT NULL,
+                    sale_price DECIMAL(10, 4) NOT NULL,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            conn.commit()
 
 
 def get_stock_price(ticker: str) -> float:
@@ -44,14 +67,12 @@ def get_option_current_data(ticker: str, expiration: str, strike: float) -> dict
 
 def cleanup_expired_options():
     """Remove options that have expired."""
-    today = date.today()
-    expired_ids = [
-        oid for oid, opt in options_db.items()
-        if datetime.strptime(opt['expiration'], '%Y-%m-%d').date() < today
-    ]
-    for oid in expired_ids:
-        del options_db[oid]
-    return len(expired_ids)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute('DELETE FROM options WHERE expiration < %s', (date.today(),))
+            deleted = cur.rowcount
+            conn.commit()
+    return deleted
 
 
 @app.route('/')
@@ -65,11 +86,16 @@ def get_options():
     # Clean up expired options first
     cleanup_expired_options()
 
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute('SELECT * FROM options ORDER BY expiration ASC')
+            options = cur.fetchall()
+
     # Cache stock prices to avoid duplicate calls for same ticker
     stock_prices = {}
 
     result = []
-    for oid, opt in options_db.items():
+    for opt in options:
         ticker = opt['ticker']
 
         # Get stock price (cached)
@@ -78,32 +104,30 @@ def get_options():
 
         current_data = get_option_current_data(
             ticker,
-            opt['expiration'],
-            opt['strike']
+            opt['expiration'].strftime('%Y-%m-%d'),
+            float(opt['strike'])
         )
 
         pnl_percent = None
         if 'error' not in current_data and current_data.get('last_price'):
+            sale_price = float(opt['sale_price'])
             # For sold options: profit when price goes down
-            pnl_percent = ((opt['sale_price'] - current_data['last_price']) / opt['sale_price']) * 100
+            pnl_percent = ((sale_price - current_data['last_price']) / sale_price) * 100
 
         result.append({
-            'id': oid,
+            'id': opt['id'],
             'ticker': ticker,
             'stock_price': stock_prices[ticker],
-            'expiration': opt['expiration'],
-            'strike': opt['strike'],
-            'sale_price': opt['sale_price'],
+            'expiration': opt['expiration'].strftime('%Y-%m-%d'),
+            'strike': float(opt['strike']),
+            'sale_price': float(opt['sale_price']),
             'current_price': current_data.get('last_price'),
             'bid': current_data.get('bid'),
             'ask': current_data.get('ask'),
             'pnl_percent': round(pnl_percent, 2) if pnl_percent is not None else None,
             'error': current_data.get('error'),
-            'added_at': opt['added_at']
+            'added_at': opt['added_at'].isoformat() if opt['added_at'] else None
         })
-
-    # Sort by expiration date (sooner first)
-    result.sort(key=lambda x: x['expiration'])
 
     return jsonify(result)
 
@@ -118,24 +142,33 @@ def add_option():
         if field not in data:
             return jsonify({'error': f'Missing field: {field}'}), 400
 
-    oid = str(uuid.uuid4())
-    options_db[oid] = {
-        'ticker': data['ticker'].upper(),
-        'expiration': data['expiration'],
-        'strike': float(data['strike']),
-        'sale_price': float(data['sale_price']),
-        'added_at': datetime.now().isoformat()
-    }
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute('''
+                INSERT INTO options (ticker, expiration, strike, sale_price)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
+            ''', (
+                data['ticker'].upper(),
+                data['expiration'],
+                float(data['strike']),
+                float(data['sale_price'])
+            ))
+            new_id = cur.fetchone()['id']
+            conn.commit()
 
-    return jsonify({'id': oid, 'message': 'Option added successfully'})
+    return jsonify({'id': new_id, 'message': 'Option added successfully'})
 
 
-@app.route('/api/options/<option_id>', methods=['DELETE'])
+@app.route('/api/options/<int:option_id>', methods=['DELETE'])
 def delete_option(option_id):
     """Delete a tracked option."""
-    if option_id in options_db:
-        del options_db[option_id]
-        return jsonify({'message': 'Option deleted successfully'})
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute('DELETE FROM options WHERE id = %s', (option_id,))
+            if cur.rowcount > 0:
+                conn.commit()
+                return jsonify({'message': 'Option deleted successfully'})
     return jsonify({'error': 'Option not found'}), 404
 
 
@@ -163,4 +196,5 @@ def get_strikes(ticker, expiration):
 
 
 if __name__ == '__main__':
+    init_db()
     app.run(debug=True, port=5001)
