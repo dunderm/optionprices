@@ -154,35 +154,78 @@ def get_options():
             cur.execute('SELECT * FROM options ORDER BY expiration ASC')
             options = cur.fetchall()
 
-    # Cache stock prices to avoid duplicate calls for same ticker
+    if not options:
+        return jsonify([])
+
+    # Get unique tickers
+    tickers = list(set(opt['ticker'] for opt in options))
+
+    # Batch fetch all data at once
+    t = Ticker(tickers)
+
+    # Get all stock prices in one call
+    prices = t.price
     stock_prices = {}
+    for ticker in tickers:
+        price_data = prices.get(ticker, {})
+        if isinstance(price_data, dict):
+            stock_prices[ticker] = price_data.get('regularMarketPrice')
+        else:
+            stock_prices[ticker] = None
+
+    # Get all option chains in one call
+    try:
+        all_chains = t.option_chain
+        if all_chains is not None and not (hasattr(all_chains, 'empty') and all_chains.empty):
+            all_chains = all_chains.reset_index()
+        else:
+            all_chains = None
+    except Exception as e:
+        logger.error(f"Error fetching option chains: {e}")
+        all_chains = None
 
     result = []
     for opt in options:
         ticker = opt['ticker']
+        expiration = opt['expiration'].strftime('%Y-%m-%d')
+        strike = float(opt['strike'])
 
-        # Get stock price (cached)
-        if ticker not in stock_prices:
-            stock_prices[ticker] = get_stock_price(ticker)
+        current_data = {"error": "No data"}
 
-        current_data = get_option_current_data(
-            ticker,
-            opt['expiration'].strftime('%Y-%m-%d'),
-            float(opt['strike'])
-        )
+        if all_chains is not None:
+            try:
+                # Filter for this specific option
+                calls = all_chains[
+                    (all_chains['symbol'] == ticker) &
+                    (all_chains['optionType'] == 'calls') &
+                    (all_chains['expiration'].dt.strftime('%Y-%m-%d') == expiration) &
+                    (abs(all_chains['strike'] - strike) < 0.01)
+                ]
+
+                if not calls.empty:
+                    row = calls.iloc[0]
+                    current_data = {
+                        "last_price": float(row['lastPrice']) if row['lastPrice'] and row['lastPrice'] == row['lastPrice'] else None,
+                        "bid": float(row['bid']) if row['bid'] and row['bid'] == row['bid'] else None,
+                        "ask": float(row['ask']) if row['ask'] and row['ask'] == row['ask'] else None,
+                    }
+                else:
+                    current_data = {"error": "Strike not found"}
+            except Exception as e:
+                logger.error(f"Error processing {ticker} {expiration} {strike}: {e}")
+                current_data = {"error": str(e)}
 
         pnl_percent = None
         if 'error' not in current_data and current_data.get('last_price'):
             sale_price = float(opt['sale_price'])
-            # For sold options: profit when price goes down
             pnl_percent = ((sale_price - current_data['last_price']) / sale_price) * 100
 
         result.append({
             'id': opt['id'],
             'ticker': ticker,
-            'stock_price': stock_prices[ticker],
-            'expiration': opt['expiration'].strftime('%Y-%m-%d'),
-            'strike': float(opt['strike']),
+            'stock_price': stock_prices.get(ticker),
+            'expiration': expiration,
+            'strike': strike,
             'sale_price': float(opt['sale_price']),
             'current_price': current_data.get('last_price'),
             'bid': current_data.get('bid'),
