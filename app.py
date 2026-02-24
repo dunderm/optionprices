@@ -4,6 +4,11 @@ import yfinance as yf
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
@@ -36,8 +41,11 @@ def get_stock_price(ticker: str) -> float:
     """Fetch current stock price."""
     try:
         stock = yf.Ticker(ticker)
-        return stock.fast_info['lastPrice']
-    except:
+        price = stock.fast_info.get('lastPrice')
+        logger.info(f"Stock price for {ticker}: {price}")
+        return price
+    except Exception as e:
+        logger.error(f"Error fetching stock price for {ticker}: {e}")
         return None
 
 
@@ -51,17 +59,21 @@ def get_option_current_data(ticker: str, expiration: str, strike: float) -> dict
         # Find the specific strike
         row = calls[calls['strike'] == strike]
         if row.empty:
+            logger.warning(f"Strike {strike} not found for {ticker} {expiration}")
             return {"error": "Strike not found"}
 
         row = row.iloc[0]
-        return {
+        result = {
             "last_price": float(row['lastPrice']) if row['lastPrice'] else None,
             "bid": float(row['bid']) if row['bid'] else None,
             "ask": float(row['ask']) if row['ask'] else None,
             "volume": int(row['volume']) if row['volume'] and row['volume'] == row['volume'] else None,
             "open_interest": int(row['openInterest']) if row['openInterest'] and row['openInterest'] == row['openInterest'] else None,
         }
+        logger.info(f"Option data for {ticker} {expiration} {strike}: {result}")
+        return result
     except Exception as e:
+        logger.error(f"Error fetching option data for {ticker} {expiration} {strike}: {e}")
         return {"error": str(e)}
 
 
@@ -170,6 +182,19 @@ def delete_option(option_id):
                 conn.commit()
                 return jsonify({'message': 'Option deleted successfully'})
     return jsonify({'error': 'Option not found'}), 404
+
+
+@app.route('/api/test/<ticker>')
+def test_ticker(ticker):
+    """Test endpoint to debug Yahoo Finance connection."""
+    result = {}
+    try:
+        stock = yf.Ticker(ticker.upper())
+        result['fast_info'] = dict(stock.fast_info)
+        result['options'] = list(stock.options)[:3] if stock.options else []
+    except Exception as e:
+        result['error'] = str(e)
+    return jsonify(result)
 
 
 @app.route('/api/expirations/<ticker>')
