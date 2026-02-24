@@ -41,11 +41,18 @@ def get_stock_price(ticker: str) -> float:
     """Fetch current stock price."""
     try:
         t = Ticker(ticker)
+        # Try price first
         price_data = t.price.get(ticker, {})
-        if isinstance(price_data, dict):
-            price = price_data.get('regularMarketPrice')
-            logger.info(f"Stock price for {ticker}: {price}")
-            return price
+        if isinstance(price_data, dict) and price_data.get('regularMarketPrice'):
+            return price_data.get('regularMarketPrice')
+        # Fallback to financial_data
+        fin_data = t.financial_data.get(ticker, {})
+        if isinstance(fin_data, dict) and fin_data.get('currentPrice'):
+            return fin_data.get('currentPrice')
+        # Fallback to summary_detail
+        summary = t.summary_detail.get(ticker, {})
+        if isinstance(summary, dict) and summary.get('previousClose'):
+            return summary.get('previousClose')
         return None
     except Exception as e:
         logger.error(f"Error fetching stock price for {ticker}: {e}")
@@ -163,15 +170,21 @@ def get_options():
     # Batch fetch all data at once
     t = Ticker(tickers)
 
-    # Get all stock prices in one call
-    prices = t.price
+    # Get all stock prices - try multiple methods
     stock_prices = {}
+    try:
+        prices = t.price
+        for ticker in tickers:
+            price_data = prices.get(ticker, {})
+            if isinstance(price_data, dict) and price_data.get('regularMarketPrice'):
+                stock_prices[ticker] = price_data.get('regularMarketPrice')
+    except Exception as e:
+        logger.error(f"Error fetching batch prices: {e}")
+
+    # Fallback for missing prices
     for ticker in tickers:
-        price_data = prices.get(ticker, {})
-        if isinstance(price_data, dict):
-            stock_prices[ticker] = price_data.get('regularMarketPrice')
-        else:
-            stock_prices[ticker] = None
+        if ticker not in stock_prices or stock_prices[ticker] is None:
+            stock_prices[ticker] = get_stock_price(ticker)
 
     # Get all option chains in one call
     try:
@@ -283,6 +296,8 @@ def test_ticker(ticker):
     """Test endpoint to debug Yahoo Finance connection."""
     result = {}
     try:
+        t = Ticker(ticker.upper())
+        result['price_raw'] = str(t.price)[:500]
         result['stock_price'] = get_stock_price(ticker.upper())
         result['expirations'] = get_option_expirations(ticker.upper())[:5]
     except Exception as e:
