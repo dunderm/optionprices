@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sold Call Options Tracker</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        }
+        body {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 20px;
+        }
+        .card {
+            background: white;
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        .form-row {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+            align-items: flex-end;
+        }
+        .form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        label {
+            font-size: 12px;
+            font-weight: 600;
+            color: #666;
+            text-transform: uppercase;
+        }
+        input, select {
+            padding: 10px 12px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            font-size: 14px;
+            min-width: 120px;
+        }
+        input:focus, select:focus {
+            outline: none;
+            border-color: #007bff;
+        }
+        button {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 600;
+        }
+        .btn-primary {
+            background: #007bff;
+            color: white;
+        }
+        .btn-primary:hover {
+            background: #0056b3;
+        }
+        .btn-primary:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+        .btn-danger {
+            background: #dc3545;
+            color: white;
+            padding: 6px 12px;
+            font-size: 12px;
+        }
+        .btn-danger:hover {
+            background: #c82333;
+        }
+        .btn-secondary {
+            background: #6c757d;
+            color: white;
+        }
+        .btn-secondary:hover {
+            background: #545b62;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        th, td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid #eee;
+        }
+        th {
+            background: #f8f9fa;
+            font-size: 12px;
+            text-transform: uppercase;
+            color: #666;
+        }
+        .profit {
+            color: #28a745;
+            font-weight: 600;
+        }
+        .loss {
+            color: #dc3545;
+            font-weight: 600;
+        }
+        .loading {
+            color: #666;
+            font-style: italic;
+        }
+        .error {
+            color: #dc3545;
+            font-size: 12px;
+        }
+        .header-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 15px;
+        }
+        .no-data {
+            text-align: center;
+            color: #666;
+            padding: 40px;
+        }
+        .ticker-input {
+            text-transform: uppercase;
+        }
+        .status-bar {
+            font-size: 12px;
+            color: #666;
+            margin-top: 10px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Sold Call Options Tracker</h1>
+
+    <div class="card">
+        <h3>Add New Option</h3>
+        <div class="form-row">
+            <div class="form-group">
+                <label>Ticker</label>
+                <input type="text" id="ticker" class="ticker-input" placeholder="AAPL" maxlength="5">
+            </div>
+            <div class="form-group">
+                <label>Expiration</label>
+                <select id="expiration" disabled>
+                    <option value="">Select ticker first</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Strike</label>
+                <select id="strike" disabled>
+                    <option value="">Select expiration first</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Your Sale Price ($)</label>
+                <input type="number" id="sale_price" step="0.01" min="0" placeholder="1.50">
+            </div>
+            <div class="form-group">
+                <button class="btn-primary" id="addBtn" onclick="addOption()" disabled>Add Option</button>
+            </div>
+        </div>
+        <div id="formError" class="error" style="margin-top: 10px;"></div>
+    </div>
+
+    <div class="card">
+        <div class="header-row">
+            <h3>Your Positions</h3>
+            <button class="btn-secondary" onclick="refreshData()">Refresh Prices</button>
+        </div>
+        <div id="tableContainer">
+            <div class="no-data">Loading...</div>
+        </div>
+        <div class="status-bar" id="statusBar"></div>
+    </div>
+
+    <script>
+        let debounceTimer;
+
+        // Fetch expirations when ticker is entered
+        document.getElementById('ticker').addEventListener('input', function(e) {
+            const ticker = e.target.value.toUpperCase();
+            e.target.value = ticker;
+
+            clearTimeout(debounceTimer);
+            if (ticker.length >= 1) {
+                debounceTimer = setTimeout(() => fetchExpirations(ticker), 500);
+            } else {
+                resetExpiration();
+            }
+        });
+
+        // Fetch strikes when expiration is selected
+        document.getElementById('expiration').addEventListener('change', function(e) {
+            const ticker = document.getElementById('ticker').value;
+            const expiration = e.target.value;
+            if (expiration) {
+                fetchStrikes(ticker, expiration);
+            } else {
+                resetStrike();
+            }
+        });
+
+        // Enable add button when all fields are filled
+        document.getElementById('strike').addEventListener('change', validateForm);
+        document.getElementById('sale_price').addEventListener('input', validateForm);
+
+        function resetExpiration() {
+            const exp = document.getElementById('expiration');
+            exp.innerHTML = '<option value="">Select ticker first</option>';
+            exp.disabled = true;
+            resetStrike();
+        }
+
+        function resetStrike() {
+            const strike = document.getElementById('strike');
+            strike.innerHTML = '<option value="">Select expiration first</option>';
+            strike.disabled = true;
+            document.getElementById('addBtn').disabled = true;
+        }
+
+        async function fetchExpirations(ticker) {
+            const exp = document.getElementById('expiration');
+            exp.innerHTML = '<option value="">Loading...</option>';
+            exp.disabled = true;
+
+            try {
+                const res = await fetch(`/api/expirations/${ticker}`);
+                const data = await res.json();
+
+                if (data.error) {
+                    exp.innerHTML = '<option value="">Invalid ticker</option>';
+                    return;
+                }
+
+                exp.innerHTML = '<option value="">Select expiration</option>';
+                data.forEach(date => {
+                    exp.innerHTML += `<option value="${date}">${date}</option>`;
+                });
+                exp.disabled = false;
+            } catch (e) {
+                exp.innerHTML = '<option value="">Error loading</option>';
+            }
+        }
+
+        async function fetchStrikes(ticker, expiration) {
+            const strike = document.getElementById('strike');
+            strike.innerHTML = '<option value="">Loading...</option>';
+            strike.disabled = true;
+
+            try {
+                const res = await fetch(`/api/strikes/${ticker}/${expiration}`);
+                const data = await res.json();
+
+                if (data.error) {
+                    strike.innerHTML = '<option value="">Error loading</option>';
+                    return;
+                }
+
+                strike.innerHTML = '<option value="">Select strike</option>';
+                data.forEach(s => {
+                    strike.innerHTML += `<option value="${s}">$${s}</option>`;
+                });
+                strike.disabled = false;
+            } catch (e) {
+                strike.innerHTML = '<option value="">Error loading</option>';
+            }
+        }
+
+        function validateForm() {
+            const ticker = document.getElementById('ticker').value;
+            const expiration = document.getElementById('expiration').value;
+            const strike = document.getElementById('strike').value;
+            const salePrice = document.getElementById('sale_price').value;
+
+            document.getElementById('addBtn').disabled = !(ticker && expiration && strike && salePrice);
+        }
+
+        async function addOption() {
+            const ticker = document.getElementById('ticker').value;
+            const expiration = document.getElementById('expiration').value;
+            const strike = document.getElementById('strike').value;
+            const salePrice = document.getElementById('sale_price').value;
+
+            const errDiv = document.getElementById('formError');
+            errDiv.textContent = '';
+
+            try {
+                const res = await fetch('/api/options', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ticker,
+                        expiration,
+                        strike: parseFloat(strike),
+                        sale_price: parseFloat(salePrice)
+                    })
+                });
+
+                const data = await res.json();
+                if (data.error) {
+                    errDiv.textContent = data.error;
+                    return;
+                }
+
+                // Clear form
+                document.getElementById('ticker').value = '';
+                document.getElementById('sale_price').value = '';
+                resetExpiration();
+
+                // Refresh table
+                refreshData();
+            } catch (e) {
+                errDiv.textContent = 'Error adding option';
+            }
+        }
+
+        async function deleteOption(id) {
+            if (!confirm('Delete this option?')) return;
+
+            try {
+                await fetch(`/api/options/${id}`, { method: 'DELETE' });
+                refreshData();
+            } catch (e) {
+                alert('Error deleting option');
+            }
+        }
+
+        async function refreshData() {
+            const container = document.getElementById('tableContainer');
+            const statusBar = document.getElementById('statusBar');
+
+            container.innerHTML = '<div class="no-data">Loading prices...</div>';
+            statusBar.textContent = '';
+
+            try {
+                const res = await fetch('/api/options');
+                const data = await res.json();
+
+                if (data.length === 0) {
+                    container.innerHTML = '<div class="no-data">No options tracked. Add one above!</div>';
+                    return;
+                }
+
+                let html = `
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Ticker</th>
+                                <th>Stock Price</th>
+                                <th>Expiration</th>
+                                <th>Strike</th>
+                                <th>Your Price</th>
+                                <th>Current</th>
+                                <th>Bid</th>
+                                <th>Ask</th>
+                                <th>P&L</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                `;
+
+                data.forEach(opt => {
+                    const pnlClass = opt.pnl_percent !== null
+                        ? (opt.pnl_percent >= 0 ? 'profit' : 'loss')
+                        : '';
+                    const pnlText = opt.pnl_percent !== null
+                        ? `${opt.pnl_percent >= 0 ? '+' : ''}${opt.pnl_percent}%`
+                        : (opt.error ? 'Error' : '-');
+
+                    html += `
+                        <tr>
+                            <td><strong>${opt.ticker}</strong></td>
+                            <td>${opt.stock_price !== null ? '$' + opt.stock_price.toFixed(2) : '-'}</td>
+                            <td>${opt.expiration}</td>
+                            <td>$${opt.strike}</td>
+                            <td>$${opt.sale_price.toFixed(2)}</td>
+                            <td>${opt.current_price !== null ? '$' + opt.current_price.toFixed(2) : '-'}</td>
+                            <td>${opt.bid !== null ? '$' + opt.bid.toFixed(2) : '-'}</td>
+                            <td>${opt.ask !== null ? '$' + opt.ask.toFixed(2) : '-'}</td>
+                            <td class="${pnlClass}">${pnlText}</td>
+                            <td><button class="btn-danger" onclick="deleteOption('${opt.id}')">Delete</button></td>
+                        </tr>
+                    `;
+                });
+
+                html += '</tbody></table>';
+                container.innerHTML = html;
+                statusBar.textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
+
+            } catch (e) {
+                container.innerHTML = '<div class="no-data error">Error loading data</div>';
+            }
+        }
+
+        // Load data on page load
+        refreshData();
+    </script>
+</body>
+</html>
