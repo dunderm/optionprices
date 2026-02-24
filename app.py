@@ -1,10 +1,10 @@
 from flask import Flask, jsonify, request, render_template
 from datetime import datetime, date
+import yfinance as yf
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
 import logging
-from yahooquery import Ticker
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -40,72 +40,33 @@ def init_db():
 def get_stock_price(ticker: str) -> float:
     """Fetch current stock price."""
     try:
-        t = Ticker(ticker)
-        # Try price first
-        price_data = t.price.get(ticker, {})
-        if isinstance(price_data, dict) and price_data.get('regularMarketPrice'):
-            return price_data.get('regularMarketPrice')
-        # Fallback to financial_data
-        fin_data = t.financial_data.get(ticker, {})
-        if isinstance(fin_data, dict) and fin_data.get('currentPrice'):
-            return fin_data.get('currentPrice')
-        # Fallback to summary_detail
-        summary = t.summary_detail.get(ticker, {})
-        if isinstance(summary, dict) and summary.get('previousClose'):
-            return summary.get('previousClose')
-        return None
+        stock = yf.Ticker(ticker)
+        price = stock.fast_info.get('lastPrice')
+        logger.info(f"Stock price for {ticker}: {price}")
+        return price
     except Exception as e:
         logger.error(f"Error fetching stock price for {ticker}: {e}")
         return None
 
 
-def get_option_expirations(ticker: str) -> list:
-    """Fetch available option expiration dates."""
-    try:
-        t = Ticker(ticker)
-        chain = t.option_chain
-        if chain is None or (hasattr(chain, 'empty') and chain.empty):
-            return []
-        expirations = chain.index.get_level_values('expiration').unique()
-        return [exp.strftime('%Y-%m-%d') for exp in expirations]
-    except Exception as e:
-        logger.error(f"Error fetching expirations for {ticker}: {e}")
-        return []
-
-
 def get_option_current_data(ticker: str, expiration: str, strike: float) -> dict:
     """Fetch current option data from Yahoo Finance."""
     try:
-        t = Ticker(ticker)
-        chain = t.option_chain
+        stock = yf.Ticker(ticker)
+        opts = stock.option_chain(expiration)
+        calls = opts.calls
 
-        if chain is None or (hasattr(chain, 'empty') and chain.empty):
-            return {"error": "No options data available"}
-
-        # Filter for calls at the specific expiration and strike
-        exp_date = datetime.strptime(expiration, '%Y-%m-%d')
-
-        # Reset index to make filtering easier
-        df = chain.reset_index()
-
-        # Filter for calls
-        calls = df[df['optionType'] == 'calls']
-
-        # Filter for expiration (compare dates)
-        calls = calls[calls['expiration'].dt.strftime('%Y-%m-%d') == expiration]
-
-        # Filter for strike
-        row = calls[abs(calls['strike'] - strike) < 0.01]
-
+        # Find the specific strike
+        row = calls[calls['strike'] == strike]
         if row.empty:
             logger.warning(f"Strike {strike} not found for {ticker} {expiration}")
             return {"error": "Strike not found"}
 
         row = row.iloc[0]
         result = {
-            "last_price": float(row['lastPrice']) if row['lastPrice'] and row['lastPrice'] == row['lastPrice'] else None,
-            "bid": float(row['bid']) if row['bid'] and row['bid'] == row['bid'] else None,
-            "ask": float(row['ask']) if row['ask'] and row['ask'] == row['ask'] else None,
+            "last_price": float(row['lastPrice']) if row['lastPrice'] else None,
+            "bid": float(row['bid']) if row['bid'] else None,
+            "ask": float(row['ask']) if row['ask'] else None,
             "volume": int(row['volume']) if row['volume'] and row['volume'] == row['volume'] else None,
             "open_interest": int(row['openInterest']) if row['openInterest'] and row['openInterest'] == row['openInterest'] else None,
         }
@@ -114,25 +75,6 @@ def get_option_current_data(ticker: str, expiration: str, strike: float) -> dict
     except Exception as e:
         logger.error(f"Error fetching option data for {ticker} {expiration} {strike}: {e}")
         return {"error": str(e)}
-
-
-def get_strikes_for_expiration(ticker: str, expiration: str) -> list:
-    """Get available strikes for a specific expiration."""
-    try:
-        t = Ticker(ticker)
-        chain = t.option_chain
-
-        if chain is None or (hasattr(chain, 'empty') and chain.empty):
-            return []
-
-        df = chain.reset_index()
-        calls = df[df['optionType'] == 'calls']
-        calls = calls[calls['expiration'].dt.strftime('%Y-%m-%d') == expiration]
-
-        return sorted(calls['strike'].unique().tolist())
-    except Exception as e:
-        logger.error(f"Error fetching strikes for {ticker} {expiration}: {e}")
-        return []
 
 
 def cleanup_expired_options():
@@ -161,84 +103,35 @@ def get_options():
             cur.execute('SELECT * FROM options ORDER BY expiration ASC')
             options = cur.fetchall()
 
-    if not options:
-        return jsonify([])
-
-    # Get unique tickers
-    tickers = list(set(opt['ticker'] for opt in options))
-
-    # Batch fetch all data at once
-    t = Ticker(tickers)
-
-    # Get all stock prices - try multiple methods
+    # Cache stock prices to avoid duplicate calls for same ticker
     stock_prices = {}
-    try:
-        prices = t.price
-        for ticker in tickers:
-            price_data = prices.get(ticker, {})
-            if isinstance(price_data, dict) and price_data.get('regularMarketPrice'):
-                stock_prices[ticker] = price_data.get('regularMarketPrice')
-    except Exception as e:
-        logger.error(f"Error fetching batch prices: {e}")
-
-    # Fallback for missing prices
-    for ticker in tickers:
-        if ticker not in stock_prices or stock_prices[ticker] is None:
-            stock_prices[ticker] = get_stock_price(ticker)
-
-    # Get all option chains in one call
-    try:
-        all_chains = t.option_chain
-        if all_chains is not None and not (hasattr(all_chains, 'empty') and all_chains.empty):
-            all_chains = all_chains.reset_index()
-        else:
-            all_chains = None
-    except Exception as e:
-        logger.error(f"Error fetching option chains: {e}")
-        all_chains = None
 
     result = []
     for opt in options:
         ticker = opt['ticker']
-        expiration = opt['expiration'].strftime('%Y-%m-%d')
-        strike = float(opt['strike'])
 
-        current_data = {"error": "No data"}
+        # Get stock price (cached)
+        if ticker not in stock_prices:
+            stock_prices[ticker] = get_stock_price(ticker)
 
-        if all_chains is not None:
-            try:
-                # Filter for this specific option
-                calls = all_chains[
-                    (all_chains['symbol'] == ticker) &
-                    (all_chains['optionType'] == 'calls') &
-                    (all_chains['expiration'].dt.strftime('%Y-%m-%d') == expiration) &
-                    (abs(all_chains['strike'] - strike) < 0.01)
-                ]
-
-                if not calls.empty:
-                    row = calls.iloc[0]
-                    current_data = {
-                        "last_price": float(row['lastPrice']) if row['lastPrice'] and row['lastPrice'] == row['lastPrice'] else None,
-                        "bid": float(row['bid']) if row['bid'] and row['bid'] == row['bid'] else None,
-                        "ask": float(row['ask']) if row['ask'] and row['ask'] == row['ask'] else None,
-                    }
-                else:
-                    current_data = {"error": "Strike not found"}
-            except Exception as e:
-                logger.error(f"Error processing {ticker} {expiration} {strike}: {e}")
-                current_data = {"error": str(e)}
+        current_data = get_option_current_data(
+            ticker,
+            opt['expiration'].strftime('%Y-%m-%d'),
+            float(opt['strike'])
+        )
 
         pnl_percent = None
         if 'error' not in current_data and current_data.get('last_price'):
             sale_price = float(opt['sale_price'])
+            # For sold options: profit when price goes down
             pnl_percent = ((sale_price - current_data['last_price']) / sale_price) * 100
 
         result.append({
             'id': opt['id'],
             'ticker': ticker,
-            'stock_price': stock_prices.get(ticker),
-            'expiration': expiration,
-            'strike': strike,
+            'stock_price': stock_prices[ticker],
+            'expiration': opt['expiration'].strftime('%Y-%m-%d'),
+            'strike': float(opt['strike']),
             'sale_price': float(opt['sale_price']),
             'current_price': current_data.get('last_price'),
             'bid': current_data.get('bid'),
@@ -296,10 +189,9 @@ def test_ticker(ticker):
     """Test endpoint to debug Yahoo Finance connection."""
     result = {}
     try:
-        t = Ticker(ticker.upper())
-        result['price_raw'] = str(t.price)[:500]
-        result['stock_price'] = get_stock_price(ticker.upper())
-        result['expirations'] = get_option_expirations(ticker.upper())[:5]
+        stock = yf.Ticker(ticker.upper())
+        result['fast_info'] = dict(stock.fast_info)
+        result['options'] = list(stock.options)[:3] if stock.options else []
     except Exception as e:
         result['error'] = str(e)
     return jsonify(result)
@@ -309,10 +201,9 @@ def test_ticker(ticker):
 def get_expirations(ticker):
     """Get available expiration dates for a ticker."""
     try:
-        expirations = get_option_expirations(ticker.upper())
-        if not expirations:
-            return jsonify({'error': 'No options found'}), 400
-        return jsonify(expirations)
+        stock = yf.Ticker(ticker.upper())
+        expirations = stock.options
+        return jsonify(list(expirations))
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
@@ -321,7 +212,9 @@ def get_expirations(ticker):
 def get_strikes(ticker, expiration):
     """Get available strikes for a ticker and expiration."""
     try:
-        strikes = get_strikes_for_expiration(ticker.upper(), expiration)
+        stock = yf.Ticker(ticker.upper())
+        opts = stock.option_chain(expiration)
+        strikes = opts.calls['strike'].tolist()
         return jsonify(strikes)
     except Exception as e:
         return jsonify({'error': str(e)}), 400
